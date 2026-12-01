@@ -7,6 +7,8 @@ import "FlovatarPack"
 import "MetadataViews"
 import "FlovatarDustToken"
 import "ViewResolver"
+import "EVM"
+import "CrossVMMetadataViews"
 
 /*
 
@@ -589,6 +591,8 @@ contract Flovatar: NonFungibleToken{
 		// optional components (Accessory, Hat, Eyeglasses and Background) from their
 		// original Template resources, while all the other unmutable components are
 		// taken from the Metadata directly.
+		// Layer order (2026-11): background, core, accessory, eyeglasses, hat = the flovatar.com
+		// builder/site order, so Flobit combos (CSS `#trigger ~ #target` rules) also fire on-chain.
 		access(all)
 		fun getSvg(): String{ 
 			var svg: String = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 3000 3000' width='100%' height='100%'>"
@@ -598,6 +602,11 @@ contract Flovatar: NonFungibleToken{
 				}
 			}
 			svg = svg.concat(self.metadata.svg)
+			if let accessory = self.getAccessory(){ 
+				if let template = FlovatarComponentTemplate.getComponentTemplate(id: accessory){ 
+					svg = svg.concat(template.svg!)
+				}
+			}
 			if let eyeglasses = self.getEyeglasses(){ 
 				if let template = FlovatarComponentTemplate.getComponentTemplate(id: eyeglasses){ 
 					svg = svg.concat(template.svg!)
@@ -605,11 +614,6 @@ contract Flovatar: NonFungibleToken{
 			}
 			if let hat = self.getHat(){ 
 				if let template = FlovatarComponentTemplate.getComponentTemplate(id: hat){ 
-					svg = svg.concat(template.svg!)
-				}
-			}
-			if let accessory = self.getAccessory(){ 
-				if let template = FlovatarComponentTemplate.getComponentTemplate(id: accessory){ 
 					svg = svg.concat(template.svg!)
 				}
 			}
@@ -642,17 +646,19 @@ contract Flovatar: NonFungibleToken{
 		
 		access(all)
 		view fun getViews(): [Type]{ 
-			return [
-			Type<MetadataViews.NFTCollectionData>(),
-			Type<MetadataViews.NFTCollectionDisplay>(),
-			Type<MetadataViews.Display>(),
-			Type<MetadataViews.Royalties>(),
-			Type<MetadataViews.Edition>(),
-			Type<MetadataViews.ExternalURL>(),
-			Type<MetadataViews.Serial>(),
-			Type<MetadataViews.Traits>(),
-			Type<MetadataViews.EVMBridgedMetadata>()
+			let views: [Type] = [
+				Type<MetadataViews.NFTCollectionData>(),
+				Type<MetadataViews.NFTCollectionDisplay>(),
+				Type<MetadataViews.Display>(),
+				Type<MetadataViews.Royalties>(),
+				Type<MetadataViews.Editions>(),
+				Type<MetadataViews.ExternalURL>(),
+				Type<MetadataViews.Serial>(),
+				Type<MetadataViews.Traits>(),
+				Type<MetadataViews.EVMBridgedMetadata>(),
+				Type<MetadataViews.Rarity>()
 			]
+			return Flovatar.hasEVMPointer() ? views.concat([Type<CrossVMMetadataViews.EVMPointer>()]) : views
 		}
 		
 		access(all)
@@ -732,20 +738,13 @@ contract Flovatar: NonFungibleToken{
 					})
 			}
 			if view == Type<MetadataViews.EVMBridgedMetadata>(){ 
-				let contractLevel = Flovatar.resolveContractView(
-						resourceType: nil,
-						viewType: Type<MetadataViews.EVMBridgedMetadata>()
-					) as! MetadataViews.EVMBridgedMetadata?
+				let contractLevel = Flovatar.resolveContractView(resourceType: nil, viewType: Type<MetadataViews.EVMBridgedMetadata>()) as! MetadataViews.EVMBridgedMetadata?
 					?? panic("Could not resolve contract-level EVMBridgedMetadata")
-				
-				return MetadataViews.EVMBridgedMetadata(
-					name: contractLevel.name,
-					symbol: contractLevel.symbol,
-					uri: MetadataViews.URI(
-						baseURI: "https://flovatar.com/flovatars/json/",
-						value: self.id.toString()
-					)
-				)
+				// tokenURI = live ERC-721 JSON (name, description, image, attributes) served by the project API (EVM-A 2026-11)
+				return MetadataViews.EVMBridgedMetadata(name: contractLevel.name, symbol: contractLevel.symbol, uri: MetadataViews.URI(baseURI: Flovatar.getEVMHost().concat("/flovatars/json/"), value: self.id.toString()))
+			}
+			if view == Type<CrossVMMetadataViews.EVMPointer>(){ 
+				return Flovatar.getEVMPointer()
 			}
 			return nil
 		}
@@ -907,12 +906,53 @@ contract Flovatar: NonFungibleToken{
 
 	access(all) 
 	view fun getContractViews(resourceType: Type?): [Type] {
-		return [
+		let views: [Type] = [
 			Type<MetadataViews.NFTCollectionData>(),
 			Type<MetadataViews.NFTCollectionDisplay>(),
 			Type<MetadataViews.EVMBridgedMetadata>()
 		]
+		return Flovatar.hasEVMPointer() ? views.concat([Type<CrossVMMetadataViews.EVMPointer>()]) : views
 	}
+	// ---- EVM-A (2026-11): cross-VM / Flow EVM metadata helpers. Functions only, no new state. ----
+
+	/// Web host serving the ERC-721 metadata JSON for this network (identical code on testnet and mainnet).
+	access(all)
+	view fun getEVMHost(): String {
+		return self.account.address == 0x921ea449dffec68a ? "https://flovatar.com" : "https://testnet.flovatar.com"
+	}
+
+	/// Account-wide cross-VM config written by an admin tx: {NFT type identifier: project ERC-721 address}.
+	access(all)
+	view fun getCrossVMConfigPath(): StoragePath {
+		return /storage/flovatarCrossVMConfig
+	}
+
+	/// True once the account stored a project ERC-721 address for this NFT type (usable in view functions).
+	access(all)
+	view fun hasEVMPointer(): Bool {
+		if let cfg = self.account.storage.borrow<&{String: EVM.EVMAddress}>(from: /storage/flovatarCrossVMConfig) {
+			return cfg[Type<@Flovatar.NFT>().identifier] != nil
+		}
+		return false
+	}
+
+	/// FLIP-318 EVMPointer to the project-owned ERC-721 (Cadence-native). nil until the account stored one for
+	/// this NFT type, so the permissionless bridge path keeps working unchanged until then.
+	access(all)
+	fun getEVMPointer(): CrossVMMetadataViews.EVMPointer? {
+		if let cfg = self.account.storage.copy<{String: EVM.EVMAddress}>(from: /storage/flovatarCrossVMConfig) {
+			if let evmAddress = cfg[Type<@Flovatar.NFT>().identifier] {
+				return CrossVMMetadataViews.EVMPointer(
+					cadenceType: Type<@Flovatar.NFT>(),
+					cadenceContractAddress: self.account.address,
+					evmContractAddress: evmAddress,
+					nativeVM: CrossVMMetadataViews.VM.Cadence
+				)
+			}
+		}
+		return nil
+	}
+
 
 
 	access(all) fun resolveContractView(resourceType: Type?, viewType: Type): AnyStruct? {
@@ -954,6 +994,8 @@ contract Flovatar: NonFungibleToken{
 						"tiktok": MetadataViews.ExternalURL("https://www.tiktok.com/@flovatar")
 					}
 				)
+			case Type<CrossVMMetadataViews.EVMPointer>():
+				return Flovatar.getEVMPointer()
 			case Type<MetadataViews.EVMBridgedMetadata>():
 				// Implementing this view gives the project control over how the bridged NFT is represented as an ERC721
 				// when bridged to EVM on Flow via the public infrastructure bridge.
@@ -964,8 +1006,8 @@ contract Flovatar: NonFungibleToken{
 					name: "Flovatar",
 					symbol: "FLVT",
 					uri: MetadataViews.URI(
-						baseURI: nil, // setting baseURI as nil sets the given value as the uri field value
-						value: "https://flovatar.com"
+						baseURI: nil, // contractURI JSON (EVM-A 2026-11)
+						value: Flovatar.getEVMHost().concat("/evm/collections/flovatar.json")
 					)
 				)
 		}
@@ -1337,7 +1379,9 @@ contract Flovatar: NonFungibleToken{
 			panic("This combination has already been taken")
 		}
 		let facialHairSvg: String = facialHairTemplate != nil ? facialHairTemplate?.svg! : ""
-		let svg = (bodyTemplate.svg!).concat(clothingTemplate.svg!).concat(hairTemplate.svg!).concat(eyesTemplate.svg!).concat(noseTemplate.svg!).concat(mouthTemplate.svg!).concat(facialHairSvg)
+		// Pack Rewind 2026-11-28: one String.join instead of a .concat chain (Cadence 1.0 meters every intermediate copy;
+		// heavy-art combinations exceeded the 9999 computation limit). Same bytes, same order.
+		let svg = String.join([bodyTemplate.svg!, clothingTemplate.svg!, hairTemplate.svg!, eyesTemplate.svg!, noseTemplate.svg!, mouthTemplate.svg!, facialHairSvg], separator: "")
 		
 		// TODO fix this with optional if possible. If I define it as UInt64?
 		// instead of UInt64 it's throwing an error even if it's defined in Metadata struct

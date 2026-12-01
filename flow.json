@@ -170,6 +170,24 @@
 				"testing": "0000000000000007",
 				"testnet": "631e88ae7f1d7c20"
 			}
+		},
+		"EVM": {
+			"source": "./contracts/core/EVM.cdc",
+			"aliases": {
+				"emulator": "f8d6e0586b0a20c7",
+				"mainnet": "e467b9dd11fa00df",
+				"testing": "0000000000000001",
+				"testnet": "8c5303eaa26202d6"
+			}
+		},
+		"CrossVMMetadataViews": {
+			"source": "./contracts/core/CrossVMMetadataViews.cdc",
+			"aliases": {
+				"emulator": "f8d6e0586b0a20c7",
+				"mainnet": "1d7e57aa55817448",
+				"testing": "0000000000000001",
+				"testnet": "631e88ae7f1d7c20"
+			}
 		}
 	},
 	"networks": {
